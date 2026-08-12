@@ -18,8 +18,9 @@ Usage:
   python3 claude_client.py --new --prompt "first message" --model sonnet
   python3 claude_client.py --refresh                  # refresh the cookie jar, exit
 
-REPL commands: /help /models /model <alias> /new /stealth on|off
-               /refresh /jar /status  exit|quit|q
+REPL commands: /help /models /model <alias> /new /stealth on|off /tools
+               /allow /refresh /jar /status /usage /export /history
+               /title /pretty  exit|quit|q
 """
 import argparse
 import ast
@@ -422,7 +423,8 @@ def norm_limit(ml):
 
 
 def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=True,
-                cookies_path=None, parent_message_uuid=None, is_new_chat=False):
+                cookies_path=None, parent_message_uuid=None, is_new_chat=False,
+                writer=None):
     """Send one prompt; stream text. Returns dict(status, text, stop, chat_id,
     assistant_uuid, usage). On 403 with auto_refresh: refresh jar once and retry."""
     last_err = None
@@ -446,8 +448,11 @@ def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=
                 text, is_final, meta = parse_completion_event(event, data)
                 if text is not None:
                     parts.append(text)
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
+                    if writer is not None:
+                        writer.write(text)
+                    else:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
                     if is_final:
                         stop = meta.get("delta", {}).get("stop_reason") or meta.get("stop_reason")
                         print(f"\n[final: {stop}]", file=sys.stderr)
@@ -526,6 +531,10 @@ def print_help():
     /refresh          run fetch_cookies.sh now
     /jar              show cookie jar stats
     /usage            show session usage + rate limits
+    /export [file]    write transcript to markdown (default claude-export-<ts>.md)
+    /history [n]      show last n exchanges
+    /title [text]     auto-title the chat via claude.ai (or set a local one)
+    /pretty on|off    toggle colored markdown rendering (default: on, tty)
     /status           show model + conversation + stealth state
     /help             show this help
     exit|quit|q       quit (auto-cleans conversation if stealth)
@@ -566,7 +575,8 @@ def approve_tool(name, args):
 
 
 def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
-                    auto_refresh, cookies_path, usage_total, last_limit, fmt_usage):
+                    auto_refresh, cookies_path, usage_total, last_limit, fmt_usage,
+                    writer=None):
     """Prompt + tool loop: send, detect TOOL: lines, execute locally, re-send."""
     transcript = [("human", input_text)]
     for it in range(MAX_TOOL_ITERS):
@@ -576,7 +586,8 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
         msg = msg + TOOL_HINT
         r = send_prompt(cookies, org, chat_id, msg, model,
                         parent_message_uuid=last_au, is_new_chat=chat_id is None,
-                        auto_refresh=auto_refresh, cookies_path=cookies_path)
+                        auto_refresh=auto_refresh, cookies_path=cookies_path,
+                        writer=writer)
         chat_id = r["chat_id"]
         last_au = r["assistant_uuid"]
         ut = r.get("usage")
@@ -612,6 +623,114 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
     return r, r["assistant_uuid"], chat_id
 
 
+HIST_FILE = os.path.expanduser("~/.claude-rev-history")
+SLASH_COMMANDS = ["allow", "export", "help", "history", "jar", "md", "model",
+                  "models", "new", "pretty", "refresh", "status", "stealth",
+                  "title", "tools", "usage"]
+ANSI = {
+    "reset": "\x1b[0m", "bold": "\x1b[1m", "dim": "\x1b[2m", "underline": "\x1b[4m",
+    "green": "\x1b[32m", "yellow": "\x1b[33m", "blue": "\x1b[34m", "cyan": "\x1b[36m",
+}
+
+
+class MDPrinter:
+    """Streaming markdown-lite ANSI renderer — fence-aware across chunk boundaries.
+    Falls back to raw passthrough when stdout is not a tty."""
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled and sys.stdout.isatty()
+        self._buf = ""
+        self._in_code = False
+
+    def write(self, chunk):
+        if not self.enabled:
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+            return
+        self._buf += chunk
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            print(self._render(line))
+        sys.stdout.flush()
+
+    def finish(self):
+        if self._buf:
+            print(self._render(self._buf))
+            self._buf = ""
+        sys.stdout.flush()
+
+    def _render(self, line):
+        fence = line.strip()
+        if not self._in_code and fence.startswith(("```", "~~~")):
+            self._in_code = True
+            return f"{ANSI['dim']}── {fence[3:].strip() or 'code'} ──{ANSI['reset']}"
+        if self._in_code and fence.startswith(("```", "~~~")):
+            self._in_code = False
+            return f"{ANSI['dim']}{'─' * 12}{ANSI['reset']}"
+        if self._in_code:
+            return f"{ANSI['cyan']}{line}{ANSI['reset']}"
+        if fence.startswith(">"):
+            return f"{ANSI['dim']}{line}{ANSI['reset']}"
+        m = re.match(r"^(#{1,6})\s+(.*)$", line)
+        if m:
+            return f"{ANSI['bold']}{ANSI['underline']}{m.group(2)}{ANSI['reset']}"
+        line = re.sub(r"^\s*[-*+]\s+", f"{ANSI['green']}•{ANSI['reset']} ", line, count=1)
+        line = re.sub(r"\*\*(.+?)\*\*", f"{ANSI['bold']}\\1{ANSI['reset']}", line)
+        line = re.sub(r"`([^`]+)`", f"{ANSI['yellow']}\\1{ANSI['reset']}", line)
+        return line
+
+
+def setup_readline():
+    """Persistent input history + /command tab-completion (tty only)."""
+    if not sys.stdin.isatty():
+        return
+    try:
+        import readline
+    except ImportError:
+        return
+    try:
+        if os.path.exists(HIST_FILE):
+            readline.read_history_file(HIST_FILE)
+        readline.set_history_length(1000)
+    except Exception:
+        pass
+
+    def completer(text, state):
+        if not text.startswith("/"):
+            return None
+        opts = [f"/{c}" for c in SLASH_COMMANDS if c.startswith(text[1:])]
+        return opts[state] if state < len(opts) else None
+
+    try:
+        readline.set_completer(completer)
+        readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
+
+
+def save_history():
+    try:
+        import readline
+        readline.write_history_file(HIST_FILE)
+    except Exception:
+        pass
+
+
+def generate_title(cookies, org, chat_id, message_content):
+    """POST /chat_conversations/{chat}/title — let claude.ai title the chat."""
+    url = f"{BASE}/api/organizations/{org}/chat_conversations/{chat_id}/title"
+    body = json.dumps({"message_content": message_content, "recent_titles": []}).encode()
+    req = urllib.request.Request(
+        url, data=body,
+        headers={k: v for k, v in headers_for(cookies, chat_id).items() if k != "Accept"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read())
+    if isinstance(data, dict):
+        return data.get("title") or "(no title)"
+    return str(data)
+
+
 def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
     model = start_model
     stealth = True
@@ -642,6 +761,10 @@ def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
 
     usage_total = {"n": 0, "tin": 0, "tout": 0, "cost": 0.0}
     last_limit = {"v": None}
+    transcript = []
+    pretty = True
+    md = MDPrinter(pretty)
+    setup_readline()
 
     def fmt_usage(ut):
         s = f"[usage {ut['in']} in / {ut['out']} out | cost {fmt_cost(ut['cost'])}"
@@ -678,7 +801,15 @@ def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
 
     while True:
         try:
-            inp = input("  You> ").strip()
+            lines = []
+            while True:
+                line = input("  ...> " if lines else "  You> ")
+                if line.endswith("\\") and not line.endswith("\\\\"):
+                    lines.append(line[:-1])
+                    continue
+                lines.append(line)
+                break
+            inp = "\n".join(lines).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -767,6 +898,49 @@ def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
                 print(f"  stealth: {'ON' if stealth else 'OFF'}  tools: {'ON' if tools_on else 'off'}")
             elif cmd == "/usage":
                 show_session_usage()
+            elif cmd == "/export":
+                if not transcript:
+                    print("  (nothing to export yet)")
+                else:
+                    path = arg or f"claude-export-{time.strftime('%Y%m%d-%H%M%S')}.md"
+                    with open(path, "w") as f:
+                        f.write("# claude-rev export\n\n")
+                        f.write(f"- model: {model}\n- chat: {chat_id or '(none)'}\n"
+                                f"- exported: {time.strftime('%Y-%m-%d %H:%M')}\n\n")
+                        for m in transcript:
+                            who = "You" if m["role"] == "user" else "Claude"
+                            f.write(f"## {who}\n\n{m['text']}\n\n")
+                    print(f"  [+] exported {len(transcript)} messages -> {path}")
+            elif cmd == "/history":
+                n = int(arg) if arg.isdigit() else 10
+                for m in transcript[-2 * n:]:
+                    who = "You" if m["role"] == "user" else "Claude"
+                    t = m["text"].replace("\n", " ")
+                    print(f"  {who}: {t[:300]}{'...' if len(t) > 300 else ''}")
+            elif cmd == "/title":
+                if arg:
+                    print(f"  [+] local title: {arg}")
+                elif not chat_id or not transcript:
+                    print("  [!] need messages in this chat first")
+                else:
+                    last_user = next((m["text"] for m in reversed(transcript)
+                                      if m["role"] == "user"), "")
+                    try:
+                        title = generate_title(cookies, org, chat_id, last_user)
+                        print(f"  [+] auto title: {title}")
+                    except Exception as e:
+                        print(f"  [!] title failed: {e}")
+            elif cmd == "/pretty":
+                if arg in ("on", "1", "true"):
+                    pretty = True
+                    md.enabled = pretty and sys.stdout.isatty()
+                    print("  [+] pretty output ON")
+                elif arg in ("off", "0", "false"):
+                    pretty = False
+                    md.enabled = False
+                    print("  [+] pretty output OFF (raw)")
+                else:
+                    print(f"  pretty output: {'ON' if md.enabled else 'off'}")
             else:
                 print(f"  Unknown command: {cmd}  (/help)")
             continue
@@ -775,15 +949,18 @@ def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
             if not chat_id:
                 created = True
             parent = last_au
+            writer = md if pretty else None
             if tools_on:
                 r, last_au, chat_id = send_with_tools(
                     cookies, org, chat_id, model, last_au, inp,
-                    auto_refresh, cookies_path, usage_total, last_limit, fmt_usage)
+                    auto_refresh, cookies_path, usage_total, last_limit, fmt_usage,
+                    writer=writer)
             else:
                 r = send_prompt(cookies, org, chat_id, inp, model,
                                 parent_message_uuid=parent,
                                 is_new_chat=chat_id is None,
-                                auto_refresh=auto_refresh, cookies_path=cookies_path)
+                                auto_refresh=auto_refresh, cookies_path=cookies_path,
+                                writer=writer)
                 chat_id = r["chat_id"]
                 last_au = r["assistant_uuid"]
                 ut = r.get("usage")
@@ -797,12 +974,20 @@ def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
                     if c:
                         usage_total["cost"] += c
                     print(fmt_usage(ut), file=sys.stderr)
+            if r.get("text"):
+                transcript.append({"role": "user", "text": inp})
+                transcript.append({"role": "assistant", "text": r["text"]})
+            if pretty:
+                md.finish()
             print()
         except RuntimeError as e:
             print(f"[!] {e}", file=sys.stderr)
+        except KeyboardInterrupt:
+            print("\n[!] interrupted", file=sys.stderr)
 
     print(f"[session] {usage_total['n']} prompts, {usage_total['tin']} in / {usage_total['tout']} out tokens, "
           f"est cost {fmt_cost(usage_total['cost'])}", file=sys.stderr)
+    save_history()
     cleanup()
 
 
