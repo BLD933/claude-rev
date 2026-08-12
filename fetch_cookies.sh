@@ -157,17 +157,54 @@ if found is None:
 
 content = found["result"]["content"]
 if isinstance(content, str):
-    items = json.loads(content)
+    payload = content
 else:
-    items = json.loads(content[0]["text"])
-if isinstance(items, str):
-    items = json.loads(items)
+    payload = content[0]["text"] if content and isinstance(content[0], dict) else str(content)
 
+# Tolerate both formats: an old-style JSON array or the new JSONL blob
+# (one item per line; items may be truncated mid-JSON but the leading
+# "request" field is always complete since it carries the Cookie header).
 jar, newest = {}, None
+raw_candidates = []
+if isinstance(payload, str):
+    text_candidates = [payload]
+else:
+    text_candidates = []
+    for it in payload:
+        if isinstance(it, dict) and isinstance(it.get("text"), str):
+            text_candidates.append(it["text"])
+        else:
+            raw_candidates.append(it)
+
+items = []
+for it in raw_candidates:
+    if isinstance(it, dict):
+        items.append(it)
+for text_blob in text_candidates:
+    for line in text_blob.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                items.append(obj)
+            continue
+        except Exception:
+            pass
+        m = re.match(r'\{"request":"((?:\\.|[^"\\])*)"', line)
+        if m:
+            try:
+                req = json.loads('"' + m.group(1) + '"')
+            except Exception:
+                req = m.group(1)
+            items.append({"request": req})
+
 for item in items:
-    req = item.get("request", "")
-    if "Host: claude.ai" in req and "Cookie:" in req:
-        newest = req  # history is oldest-first; last one wins
+    if isinstance(item, dict):
+        req = item.get("request") or item.get("requestBody") or ""
+        if "Host: claude.ai" in req and "Cookie:" in req:
+            newest = req  # history is oldest-first; last one wins
 if newest is None:
     sys.exit(1)
 
