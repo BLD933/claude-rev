@@ -64,33 +64,40 @@ fetch_once() {
     return 2
   fi
   if [ "$status" = "403" ]; then
-    echo "FAIL: Cloudflare challenge (403) — stale session." >&2
-    echo "      Reload claude.ai in the browser, then rerun." >&2
-    return 1
+    echo "NOTE: direct marker challenged (403) — browser cookies are the source of truth; continuing to extraction" >&2
   fi
 
   # 2. pull the NEWEST browser request to claude.ai from Burp history
-  local sid
-  sid=$(curl -s --max-time 5 "$MCP/" | grep -oE 'sessionId=[a-f0-9-]+' | head -1)
+  local sid tool
+  curl -sN --max-time 30 "$MCP/" > /tmp/fc_sse.txt &
+  local reader=$!
+  sleep 1.5
+  sid=$(grep -oE 'sessionId=[a-f0-9-]+' /tmp/fc_sse.txt | head -1)
   if [ -z "$sid" ]; then
     echo "FAIL: Burp MCP endpoint unreachable ($MCP)" >&2
     return 2
   fi
 
-  curl -sN --max-time 25 "$MCP/?$sid" > /tmp/fc_sse.txt &
-  local reader=$!
-  sleep 0.6
   curl -s --max-time 5 -X POST "$MCP/?$sid" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-rev","version":"1"}}}' \
     -o /tmp/fc_post1.txt
-  sleep 0.4
+  sleep 0.8
   curl -s --max-time 5 -X POST "$MCP/?$sid" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"burp_get_proxy_http_history_regex\",\"arguments\":{\"regex\":\"Host: claude\\\\.ai\",\"count\":100,\"offset\":0}}}" \
+    -d '{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}' \
+    -o /tmp/fc_tools.txt
+  sleep 3
+  tool=$( { cat /tmp/fc_sse.txt /tmp/fc_tools.txt 2>/dev/null; } | grep -oE '"name":"[^"]*history_regex"' | head -1 | cut -d'"' -f4)
+  [ -z "$tool" ] && tool="get_proxy_http_history_regex"
+  curl -sN --max-time 10 -X POST "$MCP/?$sid" \
+    -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"regex\":\"Host: claude\\\\.ai\",\"count\":100,\"offset\":0}}}" \
     -o /tmp/fc_post2.txt
+  sleep 2.5
   wait "$reader" 2>/dev/null || true
 
   # 3. extract the newest Cookie header from the MCP result; merge __cf_bm
@@ -101,38 +108,60 @@ jar_path = sys.argv[1]
 def candidates():
     for path in ("/tmp/fc_sse.txt", "/tmp/fc_post1.txt", "/tmp/fc_post2.txt"):
         try:
-            yield path, open(path, "rb").read().decode("utf-8", "replace")
+            yield path, open(path, "rb").read().decode("utf-8", "replace").replace("\r\n", "\n")
         except OSError:
             pass
 
-found = None
-for path, text in candidates():
-    for m in re.finditer(r'data: (\{.*\})', text):
-        try:
-            r = json.loads(m.group(1))
-        except Exception:
+def jsonrpc_objects(text):
+    """Yield JSON-RPC messages from raw transport text: SSE event blocks,
+    bare JSON bodies, or JSON embedded in a larger stream (balanced braces)."""
+    for block in text.split("\n\n"):
+        block = block.strip()
+        if not block:
             continue
-        if r.get("jsonrpc") == "2.0" and "result" in r:
-            found = r
-            break
-    if found is None:
+        if block.startswith("event: "):
+            data = "\n".join(l[6:] for l in block.split("\n") if l.startswith("data: "))
+            block = data.strip()
+        if not block:
+            continue
         try:
-            r = json.loads(text)
-            if "result" in r:
-                found = r
+            yield json.loads(block)
+            continue
         except Exception:
             pass
+        for m in re.finditer(r"\{", block):
+            depth = 0
+            for i in range(m.start(), len(block)):
+                if block[i] == "{":
+                    depth += 1
+                elif block[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            yield json.loads(block[m.start():i + 1])
+                        except Exception:
+                            pass
+                        break
+
+found = None
+for path, text in candidates():
+    for r in jsonrpc_objects(text):
+        if isinstance(r, dict) and r.get("id") == 2 and "result" in r:
+            found = r
+            break
     if found:
         break
 
 if found is None:
-    sys.exit("FAIL: MCP tool result not found in stream")
+    sys.exit(1)
 
 content = found["result"]["content"]
 if isinstance(content, str):
     items = json.loads(content)
 else:
     items = json.loads(content[0]["text"])
+if isinstance(items, str):
+    items = json.loads(items)
 
 jar, newest = {}, None
 for item in items:
@@ -140,11 +169,11 @@ for item in items:
     if "Host: claude.ai" in req and "Cookie:" in req:
         newest = req  # history is oldest-first; last one wins
 if newest is None:
-    sys.exit("FAIL: no browser request with Cookie header in history")
+    sys.exit(1)
 
 hm = re.search(r"Cookie: (.*?)(\r?\n|$)", newest)
 if not hm:
-    sys.exit("FAIL: no Cookie header in newest request")
+    sys.exit(1)
 jar = {k.strip(): v.strip() for k, v in re.findall(r"([^=;]+)=([^;]*)", hm.group(1))}
 try:
     jar.update(json.load(open("/tmp/fc_resp_cookies.json")))
@@ -163,8 +192,14 @@ with open(jar_path, "w") as f:
 print(f"OK: {len(ordered)} cookies -> {jar_path} "
       f"(sessionKey={'present' if 'sessionKey' in ordered else 'MISSING'}, "
       f"cf_clearance={'present' if 'cf_clearance' in ordered else 'MISSING'}, "
-      f"__cf_bm={'fresh' if '__cf_bm' in ordered and '-17864984' not in ordered['__cf_bm'] else 'fresh-or-old'})")
+      f"__cf_bm={('set' if '__cf_bm' in ordered else 'MISSING')})")
 PY
+  if [ $? -eq 0 ]; then return 0; fi
+  if [ "$status" = "403" ]; then
+    echo "FAIL: no browser traffic to claude.ai in Burp history — reload claude.ai in the browser, then rerun" >&2
+    return 1
+  fi
+  return 2
 }
 
 rc=0
