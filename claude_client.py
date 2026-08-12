@@ -250,6 +250,14 @@ def execute_tool(name, args):
         return False, f"ERROR: {e}"
 
 
+def safe_json(v):
+    """json.dumps that tolerates non-JSON types (e.g. sets from literal_eval)."""
+    try:
+        return json.dumps(v)
+    except (TypeError, ValueError):
+        return repr(v)
+
+
 def parse_tool_calls(text):
     """Return [(name, args_dict, matched_text), ...] for ALL TOOL: calls.
     Balanced-paren scan tolerates calls glued on one line and parens
@@ -632,7 +640,7 @@ def approve_tool(name, args):
     from urllib.parse import urlparse
     while True:
         try:
-            a = input(f"  approve {name}({json.dumps(args)[:160]})? [y/N/a=always] ").strip().lower()
+            a = input(f"  approve {name}({safe_json(args)[:160]})? [y/N/a=always] ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return False
@@ -691,7 +699,7 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
         transcript.append(("assistant", strip_tool_lines(r["text"])))
         results = []
         for name, args, line in calls:
-            print(f"\n[tool] {name}({json.dumps(args)[:200]})", file=sys.stderr)
+            print(f"\n[tool] {name}({safe_json(args)[:200]})", file=sys.stderr)
             if not approve_tool(name, args):
                 print("[tool] declined by user", file=sys.stderr)
                 results.append(f"[Tool result for {name}]: DECLINED by user - answer without it.")
