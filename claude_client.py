@@ -129,6 +129,8 @@ TOOL_CONTRACT = (
     "  TOOL:write_file({\"path\": \"...\", \"content\": \"...\"})  write a file\n"
     "  TOOL:run_command({\"cmd\": \"...\"})     run a shell command (30s timeout)\n"
     "  TOOL:web_fetch({\"url\": \"...\"})       GET a web page (15s timeout)\n"
+    "You do not have any other tools or APIs to read files or run commands — use "
+    "the TOOL: line above whenever file, directory, command, or web data is needed.\n"
 )
 
 TOOL_HINT = (
@@ -571,8 +573,7 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
         msg = transcript[-1][1]
         if it == 0:
             msg = TOOL_CONTRACT + "\n\nUser: " + msg
-        else:
-            msg = msg + TOOL_HINT
+        msg = msg + TOOL_HINT
         r = send_prompt(cookies, org, chat_id, msg, model,
                         parent_message_uuid=last_au, is_new_chat=chat_id is None,
                         auto_refresh=auto_refresh, cookies_path=cookies_path)
