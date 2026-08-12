@@ -120,14 +120,17 @@ MAX_TOOL_ITERS = 8
 
 TOOL_CONTRACT = (
     "For questions about files, directories, shell commands, or web pages on this "
-    "machine, first reply with exactly one line in this format, copied exactly: "
-    "TOOL:list_dir({\"path\": \".\"}) - nothing else on that line. I will execute that "
-    "tool for you and send you back its real output as the next message; after that, "
-    "answer using only that output. Tools you may request the same way, with the "
-    "same one-line format:\n"
+    "machine, first reply with one TOOL: line per call, copied exactly: "
+    "TOOL:list_dir({\"path\": \".\"}) — nothing else on that line. You may emit "
+    "several TOOL: lines one after another in a single reply. I will execute those "
+    "tools for you and send you back their real output as the next message; after "
+    "that, answer using only that output. Tools you may request the same way, with "
+    "the same one-line format:\n"
     "  TOOL:read_file({\"path\": \"...\"})      read a text file (256KB cap)\n"
     "  TOOL:list_dir({\"path\": \"...\"})       list directory entries\n"
     "  TOOL:write_file({\"path\": \"...\", \"content\": \"...\"})  write a file\n"
+    "  TOOL:edit_lines({\"path\": \"...\", \"start\": N, \"delete\": M, \"content\": \"...\"})\n"
+    "        replace M consecutive lines at 1-based line N with content (delete=0 inserts)\n"
     "  TOOL:run_command({\"cmd\": \"...\"})     run a shell command (30s timeout)\n"
     "  TOOL:web_fetch({\"url\": \"...\"})       GET a web page (15s timeout)\n"
     "You do not have any other tools or APIs — no bash_tool, create_file, "
@@ -191,9 +194,11 @@ def execute_tool(name, args):
             p = os.path.expanduser(args["path"])
             with open(p, "rb") as f:
                 data = f.read(256 * 1024 + 1)
+            text = data.decode("utf-8", "replace")
             if len(data) > 256 * 1024:
-                return True, "(truncated to 256KB)\n" + data[:256 * 1024].decode("utf-8", "replace")
-            return True, data.decode("utf-8", "replace")
+                text = "(truncated to 256KB)\n" + text[:256 * 1024]
+            numbered = "\n".join(f"{i + 1:6d}| {ln}" for i, ln in enumerate(text.split("\n")))
+            return True, numbered
         if name == "list_dir":
             p = os.path.expanduser(args["path"])
             entries = sorted(os.listdir(p))
@@ -204,6 +209,25 @@ def execute_tool(name, args):
             with open(p, "w") as f:
                 f.write(args.get("content", ""))
             return True, f"wrote {len(args.get('content', ''))} bytes to {p}"
+        if name == "edit_lines":
+            p = os.path.expanduser(args["path"])
+            start = int(args.get("start", 1))
+            delete = int(args.get("delete", 0))
+            if start < 1:
+                return False, "start must be >= 1 (1-based line number)"
+            with open(p, encoding="utf-8", errors="replace") as f:
+                lines = f.read().split("\n")
+            before = len(lines)
+            begin = min(start - 1, len(lines))
+            end = min(begin + delete, len(lines))
+            content = args.get("content", "")
+            del lines[begin:end]
+            lines[begin:begin] = content.split("\n")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            return True, (f"edited {p}: replaced {end - begin} line(s) at line {start} "
+                          f"with {len(content.split(chr(10)))} new line(s) "
+                          f"({before} -> {len(lines)} lines total)")
         if name == "run_command":
             cmd = args.get("cmd") or args.get("command")
             r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=30)
@@ -226,31 +250,63 @@ def execute_tool(name, args):
         return False, f"ERROR: {e}"
 
 
-def parse_tool_line(text):
-    """Return (name, args_dict, line) for the first TOOL: call, else None.
-    Scans the whole text so args may span lines; JSON args may contain newlines."""
-    m = re.search(r"TOOL:\s*([A-Za-z_]+)\((.*?)\)\s*(?:\n|$)", text, re.S)
-    if not m:
-        return None
-    name, raw = m.group(1), m.group(2)
-    try:
-        args = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError:
+def parse_tool_calls(text):
+    """Return [(name, args_dict, matched_text), ...] for ALL TOOL: calls.
+    Balanced-paren scan tolerates calls glued on one line and parens
+    inside JSON string values."""
+    calls = []
+    i = 0
+    while True:
+        m = re.search(r"TOOL:\s*([A-Za-z_]+)\s*\(", text[i:])
+        if not m:
+            break
+        name = m.group(1)
+        j = i + m.end()
+        depth = 1
+        in_str = False
+        k = j
+        while k < len(text) and depth:
+            ch = text[k]
+            if in_str:
+                if ch == "\\":
+                    k += 1
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            k += 1
+        if depth:
+            break
+        raw = text[j:k - 1]
         try:
-            args = ast.literal_eval(raw) if raw.strip() else {}
-        except (ValueError, SyntaxError):
-            return None
-    return name, args, m.group(0)
+            args = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            try:
+                args = ast.literal_eval(raw) if raw.strip() else {}
+            except (ValueError, SyntaxError):
+                args = None
+        if args is not None:
+            calls.append((name, args, text[i + m.start():k]))
+        i = k
+    return calls
+
+
+def parse_tool_line(text):
+    """Return (name, args_dict, line) for the first TOOL: call, else None."""
+    calls = parse_tool_calls(text)
+    return calls[0] if calls else None
 
 
 def strip_tool_lines(text):
-    out = []
-    for line in text.split("\n"):
-        s = line.strip()
-        if s.startswith("TOOL:"):
-            continue
-        out.append(line)
-    return "\n".join(out)
+    """Remove every TOOL: call (incl. several glued on one line)."""
+    out = text
+    for name, args, matched in parse_tool_calls(text):
+        out = out.replace(matched, "", 1)
+    return out
 
 
 def load_cookies(path):
@@ -567,9 +623,9 @@ def print_models(current):
 
 
 def approve_tool(name, args):
-    """Approval gate: allowlist auto-approves reads/web; writes/shell always ask."""
+    """Approval gate: allowlist auto-approves reads/edits/web; writes/shell always ask."""
     al = load_allowlist()
-    if name in ("read_file", "list_dir") and path_allowed(args.get("path", ""), al):
+    if name in ("read_file", "list_dir", "edit_lines") and path_allowed(args.get("path", ""), al):
         return True
     if name == "web_fetch" and domain_allowed(args.get("url", ""), al):
         return True
@@ -623,8 +679,8 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
             if c:
                 usage_total["cost"] += c
             print(fmt_usage(ut), file=sys.stderr)
-        tl = parse_tool_line(r["text"])
-        if tl is None:
+        calls = parse_tool_calls(r["text"])
+        if not calls:
             transcript.append(("assistant", r["text"]))
             if not nudged and REFUSAL_RE.search(r["text"]):
                 print("[*] model declined tools — nudging once", file=sys.stderr)
@@ -632,17 +688,19 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
                 nudged = True
                 continue
             return r, last_au, chat_id
-        name, args, line = tl
-        print(f"\n[tool] {name}({json.dumps(args)[:200]})", file=sys.stderr)
         transcript.append(("assistant", strip_tool_lines(r["text"])))
-        if not approve_tool(name, args):
-            transcript.append(("human", "The user declined that tool call. Answer without it."))
-            print("[tool] declined by user", file=sys.stderr)
-            continue
-        ok, result = execute_tool(name, args)
-        preview = result[:400].replace("\n", " | ")
-        print(f"[tool result] {'OK' if ok else 'ERR'}: {preview}", file=sys.stderr)
-        transcript.append(("human", f"[Tool result for {name}]:\n{result}"))
+        results = []
+        for name, args, line in calls:
+            print(f"\n[tool] {name}({json.dumps(args)[:200]})", file=sys.stderr)
+            if not approve_tool(name, args):
+                print("[tool] declined by user", file=sys.stderr)
+                results.append(f"[Tool result for {name}]: DECLINED by user - answer without it.")
+                continue
+            ok, result = execute_tool(name, args)
+            preview = result[:400].replace("\n", " | ")
+            print(f"[tool result] {'OK' if ok else 'ERR'}: {preview}", file=sys.stderr)
+            results.append(f"[Tool result for {name}]:\n{result}")
+        transcript.append(("human", "\n\n".join(results)))
     transcript.append(("human", "Maximum tool iterations reached - give your final answer now."))
     r = send_prompt(cookies, org, chat_id, transcript[-1][1], model,
                     parent_message_uuid=last_au,
