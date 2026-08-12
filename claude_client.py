@@ -178,7 +178,7 @@ def execute_tool(name, args):
                 f.write(args.get("content", ""))
             return True, f"wrote {len(args.get('content', ''))} bytes to {p}"
         if name == "run_command":
-            cmd = args["cmd"]
+            cmd = args.get("cmd") or args.get("command")
             r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=30)
             out = (r.stdout or "") + (("\n[stderr] " + r.stderr) if r.stderr else "")
             return r.returncode == 0, (out[:50000] or "(no output)") + f" [exit {r.returncode}]"
