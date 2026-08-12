@@ -22,6 +22,7 @@ REPL commands: /help /models /model <alias> /new /stealth on|off
                /refresh /jar /status  exit|quit|q
 """
 import argparse
+import ast
 import json
 import os
 import re
@@ -117,17 +118,23 @@ ALLOWLIST_FILE = os.path.expanduser("~/.config/claude-rev-tools.json")
 MAX_TOOL_ITERS = 8
 
 TOOL_CONTRACT = (
-    "You have access to local tools. When you need one, reply with EXACTLY one line "
-    "of the form TOOL:name({'json args'}) and nothing else on that line. Then I will "
-    "execute it and send you the result as a new message. Available tools:\n"
-    "  read_file(path)      - read a text file (256KB cap)\n"
-    "  list_dir(path)       - list directory entries\n"
-    "  write_file(path, content) - write text to a file\n"
-    "  run_command(cmd)     - run a shell command (30s timeout)\n"
-    "  web_fetch(url)       - GET a web page (15s timeout, 5MB cap)\n"
-    "Use tools when the task requires reading files, listing directories, running "
-    "commands or fetching pages. After you receive a tool result, continue normally. "
-    "Never invent file contents - read them."
+    "For questions about files, directories, shell commands, or web pages on this "
+    "machine, first reply with exactly one line in this format, copied exactly: "
+    "TOOL:list_dir({\"path\": \".\"}) - nothing else on that line. I will execute that "
+    "tool for you and send you back its real output as the next message; after that, "
+    "answer using only that output. Tools you may request the same way, with the "
+    "same one-line format:\n"
+    "  TOOL:read_file({\"path\": \"...\"})      read a text file (256KB cap)\n"
+    "  TOOL:list_dir({\"path\": \"...\"})       list directory entries\n"
+    "  TOOL:write_file({\"path\": \"...\", \"content\": \"...\"})  write a file\n"
+    "  TOOL:run_command({\"cmd\": \"...\"})     run a shell command (30s timeout)\n"
+    "  TOOL:web_fetch({\"url\": \"...\"})       GET a web page (15s timeout)\n"
+)
+
+TOOL_HINT = (
+    "\n(If answering still needs local files, commands, or web content, first reply "
+    "with exactly one line: TOOL:run_command({\"cmd\": \"...\"}) or the matching tool "
+    "format above.)"
 )
 
 
@@ -209,7 +216,10 @@ def parse_tool_line(text):
     try:
         args = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
-        return None
+        try:
+            args = ast.literal_eval(raw) if raw.strip() else {}
+        except (ValueError, SyntaxError):
+            return None
     return name, args, m.group(0)
 
 
@@ -558,7 +568,12 @@ def send_with_tools(cookies, org, chat_id, model, last_au, input_text,
     """Prompt + tool loop: send, detect TOOL: lines, execute locally, re-send."""
     transcript = [("human", input_text)]
     for it in range(MAX_TOOL_ITERS):
-        r = send_prompt(cookies, org, chat_id, transcript[-1][1], model,
+        msg = transcript[-1][1]
+        if it == 0:
+            msg = TOOL_CONTRACT + "\n\nUser: " + msg
+        else:
+            msg = msg + TOOL_HINT
+        r = send_prompt(cookies, org, chat_id, msg, model,
                         parent_message_uuid=last_au, is_new_chat=chat_id is None,
                         auto_refresh=auto_refresh, cookies_path=cookies_path)
         chat_id = r["chat_id"]
