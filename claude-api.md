@@ -35,7 +35,7 @@ Source: live capture of the claude.ai web client (Chrome 150, build ts `17864841
 POST /api/organizations/{ORG}/chat_conversations/{CHAT}/completion
 ```
 
-### Request (captured verbatim structure)
+### Request (captured verbatim structure — RE-VERIFIED live Aug 2026)
 
 Headers:
 
@@ -52,7 +52,9 @@ User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Geck
 
 Notably absent from the captured completion request: `anthropic-client-sha` / `anthropic-client-build` / `anthropic-client-version` (those appear on other API GETs but not on the completion POST).
 
-Body (JSON, `Content-Length: 5997` for the test message):
+**Chat UUID is client-generated (UUIDv4)** — the web invents it at send time and POSTs to `/chat_conversations/{uuid}/completion`; the server creates the conversation. Verified by a fetch-hook capture: the completion URL carried a fresh uuid that had never appeared on the wire before. No `POST /chat_conversations` create call is needed.
+
+Turn-1 body (JSON, `Content-Length: 5997` observed):
 
 ```json
 {
@@ -61,31 +63,46 @@ Body (JSON, `Content-Length: 5997` for the test message):
   "locale": "en-US",
   "model": "claude-haiku-4-5-20251001",
   "thinking_mode": "off",
-  "tools": [
-    { "name": "read_me", "description": "Returns required context for show_widget (CSS variables, colors, typography, layout rules, examples). Call before your first show_widget call. ..." }
-  ]
+  "tools": [ ... account integration tools (read_me, show_widget, artifacts_v0, repl_v0, widgets) ... ],
+  "turn_message_uuids": {
+    "human_message_uuid": "<UUIDv7>", "assistant_message_uuid": "<UUIDv7>"
+  },
+  "attachments": [], "files": [], "sync_sources": [],
+  "rendering_mode": "messages",
+  "create_conversation_params": {
+    "name": "", "model": "claude-haiku-4-5-20251001", "include_conversation_preferences": true,
+    "paprika_mode": null, "compass_mode": null, "tool_search_mode": "auto",
+    "is_temporary": false, "enabled_imagine": true
+  }
 }
 ```
 
+Follow-up turns: replace `create_conversation_params` with `"parent_message_uuid": "<uuid of the last assistant message>"` — the server keeps the thread (verified: turn 2 recalls turn-1 facts). `claude-sonnet-4-6` also sends `"effort": "low"` after `model`.
+
 - `model` observed: `claude-haiku-4-5-20251001` (free plan default). Note the `YYYYMMDD` suffix pattern.
-- `tools` appears optional (read_me widget-context tool; a minimal body without `tools` is accepted — see validation run).
+- `turn_message_uuids` are UUIDv7 (RFC 9562, timestamp-prefixed `019f...`); the server ECHOES `assistant_message_uuid` back as the message uuid.
+- `tools` array is optional (`tools: []` accepted — verified).
 - `thinking_mode: "off"` default.
 
 ### Response
 
-SSE stream (`Content-Type: text/event-stream`). Verified format (Aug 2026):
+SSE stream (`Content-Type: text/event-stream`). VERIFIED live format (Aug 2026) — standard Messages events, NOT the legacy `{"type":"completion"}` objects:
 
 ```
-event: completion
-data: {"type":"completion","id":"chatcompl_011CdwxhRK8vzqsw9DpMsUze","completion":"yo","stop_reason":null,"model":"","stop":null,"log_id":"chatcompl_...","messageLimit":{"type":"within_limit",...},"completion_type":"unparsed"}
+event: conversation_ready          (turn 1 only; payload is ONLY {"type":"conversation_ready"})
+event: message_start               message.id = chatcompl_..., message.uuid == our assistant_message_uuid,
+                                   message.parent_uuid == our human_message_uuid
+event: content_block_start
+event: content_block_delta         delta.type=text_delta, delta.text = incremental chunks (accumulate)
+event: content_block_stop
+event: message_delta               delta.stop_reason: end_turn
+event: message_limit               rate-limit windows: message_limit.windows.{5h,7d} = {status, utilization, resets_at};
+                                   message_limit.resolved.limit = {kind: session, percent, resets_at ISO, ...}
+event: message_stop
 ```
 
-- Every event is `event: completion`; the JSON has `type: "completion"`.
-- `completion` carries incremental text chunks (accumulate them).
-- `id` / `log_id` = `chatcompl_...` per response.
-- `model` is empty; `stop_reason` null during streaming.
-- Final event: `stop_reason: "stop_sequence"`, `stop: "\n\nHuman:"` (legacy stop sequence), plus a `messageLimit` object with rate-limit windows (`5h` / `7d` `utilization` and `resets_at` epoch ms; `resolved` → `kind: session`, `percent`, `status: ok|...`, `disabled_reason: overage_not_provisioned` on free plan).
-- No `content_block_delta`/`message_start`/Anthropic message-API events are emitted by this endpoint anymore.
+- `conversation_ready` carries no conversation uuid (and no header does either) — track the uuid you generated.
+- The next turn's `parent_message_uuid` is our own `assistant_message_uuid` (or the last assistant message uuid from `GET .../chat_conversations/{CHAT}?tree=True` when resuming).
 
 ## Replay / client notes (validated Aug 2026)
 
