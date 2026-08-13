@@ -36,7 +36,7 @@ import uuid
 
 BASE = "https://claude.ai"
 JAR_DEFAULT = "/tmp/claude-rev-cookies.json"
-ORG_DEFAULT = "1fd0b23a-f28f-45d8-aac4-81101a721a49"
+ORG_DEFAULT = os.environ.get("CLAUDE_ORG", "")
 FETCH_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fetch_cookies.sh")
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/150.0.0.0 Safari/537.36")
@@ -322,6 +322,15 @@ def load_cookies(path):
         return json.load(f)
 
 
+def org_from_jar(path):
+    """Read org uuid from the jar's lastActiveOrg cookie."""
+    try:
+        with open(path) as f:
+            return json.load(f).get("lastActiveOrg", "")
+    except Exception:
+        return ""
+
+
 def cookie_header(cookies):
     return "; ".join(f"{k}={v}" for k, v in cookies.items())
 
@@ -585,14 +594,33 @@ def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=
                 print(f"[!] rate limited — waiting {retry}s", file=sys.stderr)
                 time.sleep(retry)
                 continue
-            if e.code == 403 and attempt == 1 and auto_refresh:
-                print(f"\n[403] Cloudflare challenge — refreshing cookies and retrying...", file=sys.stderr)
-                fresh = refresh_jar(cookies_path) if cookies_path else None
-                if fresh:
-                    cookies = fresh
-                    continue
-            if e.code == 403 and ("model" in body.lower() or "tier" in body.lower()):
-                raise RuntimeError(f"HTTP 403: model '{model}' not available on this account tier")
+            if e.code == 403:
+                low = body.lower()
+                session_invalid = ("account_session_invalid" in low or
+                                   '"type":"permission_error"' in low or
+                                   "invalid authorization" in low)
+                cf_challenge = (
+                    bool(e.headers.get("cf-mitigated"))
+                    or "just a moment" in low
+                    or body.lstrip().lower().startswith("<!doctype html")
+                    or body.lstrip().lower().startswith("<html")
+                )
+                if session_invalid:
+                    raise RuntimeError(
+                        "HTTP 403: sessionKey invalid/expired (account_session_invalid) — "
+                        "reload claude.ai in the browser and re-login, then /refresh "
+                        "will pick up a live session"
+                    )
+                if cf_challenge and attempt == 1 and auto_refresh:
+                    print(f"\n[403] Cloudflare challenge — refreshing cookies and retrying...", file=sys.stderr)
+                    fresh = refresh_jar(cookies_path) if cookies_path else None
+                    if fresh:
+                        cookies = fresh
+                        org = fresh.get("lastActiveOrg") or org
+                        continue
+                if "model" in low or "tier" in low:
+                    raise RuntimeError(f"HTTP 403: model '{model}' not available on this account tier")
+                raise RuntimeError(f"HTTP 403: {body[:200]}")
             raise RuntimeError(f"HTTP {e.code}: {body[:200]}")
         except urllib.error.URLError as e:
             raise RuntimeError(f"network error: {e.reason}")
@@ -847,6 +875,7 @@ def repl(cookies_path, org, start_chat, start_new, start_model, auto_refresh):
     print("  ║  claude-rev interactive client                     ║")
     print("  ╚════════════════════════════════════════════════════╝")
     print(f"[*] model:   {model}")
+    print(f"[*] org:     {org}")
     print(f"[*] cookies: {cookies_path}")
     print(f"[*] jar:     {len(cookies)} cookies "
           f"(sessionKey={'yes' if 'sessionKey' in cookies else 'NO'})")
@@ -1090,7 +1119,7 @@ def main():
     ap.add_argument("--cookies", default=JAR_DEFAULT,
                     help=f"cookie jar JSON (default {JAR_DEFAULT})")
     ap.add_argument("--org", default=ORG_DEFAULT,
-                    help=f"organization uuid (default {ORG_DEFAULT})")
+                    help="organization uuid (default: jar lastActiveOrg cookie)")
     ap.add_argument("--chat", help="existing conversation uuid to resume")
     ap.add_argument("--new", action="store_true", help="start a brand-new chat")
     ap.add_argument("--prompt", help="single prompt (omit to enter interactive REPL)")
@@ -1105,9 +1134,13 @@ def main():
         cookies = refresh_jar(args.cookies)
         if cookies is None:
             sys.exit(1)
-        print(f"OK: {len(cookies)} cookies in {args.cookies}")
+        org = args.org or cookies.get("lastActiveOrg", "")
+        print(f"OK: {len(cookies)} cookies in {args.cookies} (org {org or 'UNKNOWN'})")
         return
 
+    org = args.org or org_from_jar(args.cookies)
+    if not org:
+        ap.error("unable to resolve org uuid — set --org, CLAUDE_ORG, or run --refresh first")
     model = resolve_model(args.model)
     auto_refresh = not args.no_auto_refresh
 
@@ -1117,10 +1150,10 @@ def main():
         parent = None
         if args.chat:
             chat_id = args.chat
-            parent, _ = get_thread_tail(cookies, args.org, chat_id)
+            parent, _ = get_thread_tail(cookies, org, chat_id)
         elif not args.new:
             ap.error("either --chat {uuid} or --new is required with --prompt")
-        r = send_prompt(cookies, args.org, chat_id, args.prompt, model,
+        r = send_prompt(cookies, org, chat_id, args.prompt, model,
                         stream=not args.no_stream, auto_refresh=auto_refresh,
                         cookies_path=args.cookies, parent_message_uuid=parent)
         print()
@@ -1129,7 +1162,7 @@ def main():
         print(f"[chat {r['chat_id']}]", file=sys.stderr)
         return
 
-    repl(args.cookies, args.org, args.chat, args.new, model, auto_refresh)
+    repl(args.cookies, org, args.chat, args.new, model, auto_refresh)
 
 
 if __name__ == "__main__":

@@ -19,18 +19,37 @@
 #          2 Burp/MCP unreachable or missing curl_cffi.
 set -uo pipefail
 
-ORG="${2:-1fd0b23a-f28f-45d8-aac4-81101a721a49}"
+ORG="${2:-${CLAUDE_ORG:-}}"
 JAR="${CLAUDE_JAR:-/tmp/claude-rev-cookies.json}"
 MCP="http://127.0.0.1:9876"
 WATCH="${WATCH:-0}"
 if [ "${1:-}" = "--watch" ]; then WATCH="${2:-60}"; fi
 
+# Derive ORG from the existing jar's lastActiveOrg cookie if not given on the
+# CLI or via CLAUDE_ORG — the org uuid lives in the jar, so it must not be
+# hardcoded. Priority: positional arg > CLAUDE_ORG > jar lastActiveOrg.
+if [ -z "$ORG" ] && [ -f "$JAR" ]; then
+  ORG=$(python3 - "$JAR" <<'PY'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("lastActiveOrg", ""))
+except Exception:
+    print("")
+PY
+)
+fi
+# Marker request needs no org (client-health echoes fresh __cf_bm Set-Cookie).
+MARKER_URL="https://claude.ai/edge-api/client-health/check?platform=web&bundle=1786484189"
+if [ -n "$ORG" ]; then
+  MARKER_URL="https://claude.ai/api/organizations/$ORG?x="
+fi
+
 direct_marker() {
   # direct marker GET (no proxy) with Chrome TLS impersonation; merges fresh __cf_bm
-  MARKER="$1" ORG="$ORG" python3 - <<'PY'
+  MARKER="$1" MARKER_URL="$MARKER_URL" python3 - <<'PY'
 import json, os
 from curl_cffi import requests as cr
-marker, org = os.environ["MARKER"], os.environ["ORG"]
+marker, url = os.environ["MARKER"], os.environ["MARKER_URL"]
 cookies = {}
 if os.path.exists(os.environ.get("JAR_PATH", "/nonexistent")):
     try:
@@ -38,8 +57,7 @@ if os.path.exists(os.environ.get("JAR_PATH", "/nonexistent")):
     except Exception:
         pass
 try:
-    r = cr.get(f"https://claude.ai/api/organizations/{org}?x={marker}",
-               impersonate="chrome", cookies=cookies, timeout=20)
+    r = cr.get(url + marker, impersonate="chrome", cookies=cookies, timeout=20)
     with open("/tmp/fc_status.txt", "w") as f:
         f.write(str(r.status_code))
     with open("/tmp/fc_resp_cookies.json", "w") as f:
@@ -53,21 +71,136 @@ PY
   cat /tmp/fc_status.txt 2>/dev/null || echo "000"
 }
 
+browser_jar() {
+  # read claude.ai cookies straight from the local browser cookie DBs
+  # (Chrome all profiles, Brave, Chromium, Firefox) — decryption via
+  # browser_cookie3 (keyring). Primary source; no Burp, no MITM.
+  # Prefers the most-recently-used profile that still holds a sessionKey;
+  # merges the marker response (fresh __cf_bm) and writes the final jar.
+  # Exit: 0 written, 1 no usable sessionKey found (caller falls back to Burp).
+  MARKER_RESP="/tmp/fc_resp_cookies.json" JAR_PATH="$JAR" python3 - <<'PY'
+import json, os, glob, sys
+
+def prof_jar(path):
+    import browser_cookie3
+    try:
+        cj = browser_cookie3.chrome(cookie_file=path)
+    except Exception:
+        return {}
+    out = {}
+    for c in cj:
+        if c.domain.endswith("claude.ai"):
+            out[c.name] = c.value
+    return out
+
+def firefox_jar():
+    import browser_cookie3
+    try:
+        cj = browser_cookie3.firefox(domain_name=".claude.ai")
+    except Exception:
+        return {}
+    return {c.name: c.value for c in cj}
+
+best, best_key = {}, (-1, -1.0)
+for base in (os.path.expanduser("~/.config/google-chrome"),
+             os.path.expanduser("~/.config/BraveSoftware/Brave-Browser"),
+             os.path.expanduser("~/.config/chromium")):
+    if not os.path.isdir(base):
+        continue
+    profiles = sorted(glob.glob(os.path.join(base, "Profile *"))) + [os.path.join(base, "Default")]
+    for prof in profiles:
+        for db in (os.path.join(prof, "Cookies"), os.path.join(prof, "Network", "Cookies")):
+            if not os.path.isfile(db):
+                continue
+            try:
+                mtime = os.path.getmtime(db)
+            except OSError:
+                mtime = 0.0
+            jar = prof_jar(db)
+            if not jar.get("sessionKey"):
+                continue
+            key = (1 if "lastActiveOrg" in jar else 0, mtime)
+            if key > best_key:
+                best_key, best = key, jar
+
+if not best.get("sessionKey"):
+    best = firefox_jar()
+if not best.get("sessionKey"):
+    sys.exit(1)
+
+try:
+    best.update(json.load(open(os.environ["MARKER_RESP"])))
+except OSError:
+    pass
+
+priority = ["sessionKey", "sessionKeyV3", "routingHint", "cf_clearance", "lastActiveOrg",
+            "activitySessionId", "anthropic-device-id", "__cf_bm", "_cfuvid"]
+ordered = {}
+for k in priority:
+    if k in best:
+        ordered[k] = best.pop(k)
+ordered.update(best)
+jar_path = os.environ["JAR_PATH"]
+with open(jar_path, "w") as f:
+    json.dump(ordered, f, indent=2)
+print(f"OK: {len(ordered)} cookies -> {jar_path} "
+      f"(browser DB, sessionKey={'present' if 'sessionKey' in ordered else 'MISSING'}, "
+      f"cf_clearance={'present' if 'cf_clearance' in ordered else 'MISSING'}, "
+      f"__cf_bm={('set' if '__cf_bm' in ordered else 'MISSING')})")
+PY
+}
+
 fetch_once() {
-  # 1. direct marker: refresh __cf_bm, prove the session is alive
   local marker="auto_$(date +%s%N | cut -c1-13)"
   local status
-  JAR_PATH="$JAR" status=$(direct_marker "$marker")
+  # no stale marker response from a previous run may leak into the merge
+  rm -f /tmp/fc_resp_cookies.json
 
+  # 1. primary: read the browser's own cookie DB (all Chrome profiles +
+  #    Brave/Chromium/Firefox). No Burp, no MITM, always current.
+  if browser_jar; then
+    # 2. validate with the FRESH browser cookies (this was the bug: the old
+    #    flow marked with a stale jar, fell back to stale history on 403, and
+    #    retried with a dead sessionKey -> account_session_invalid)
+    JAR_PATH="$JAR" status=$(direct_marker "$marker")
+    if [ "$status" = "000" ]; then
+      echo "FAIL: marker request failed (curl_cffi missing?) — $(cat /tmp/fc_err.txt 2>/dev/null)" >&2
+      return 2
+    fi
+    if [ "$status" = "200" ]; then
+      echo "DIRECT OK: browser-session marker 200 (cf_clearance live)" >&2
+    fi
+    # 3. merge the fresh __cf_bm the marker response just minted
+    JAR_PATH="$JAR" MARKER_RESP="/tmp/fc_resp_cookies.json" python3 - <<'PY'
+import json, os, sys
+resp = os.environ["MARKER_RESP"]
+if os.path.exists(resp):
+    try:
+        fresh = json.load(open(resp))
+    except Exception:
+        fresh = {}
+    if fresh:
+        jar_path = os.environ["JAR_PATH"]
+        jar = json.load(open(jar_path))
+        jar.update({k: v for k, v in fresh.items() if k in
+                    ("__cf_bm", "cf_clearance", "_cfuvid")})
+        json.dump(jar, open(jar_path, "w"), indent=2)
+        print(f"    merged {len(fresh)} fresh response cookies (__cf_bm={'set' if '__cf_bm' in fresh else 'n/a'})", file=sys.stderr)
+PY
+    return 0
+  fi
+  echo "NOTE: no sessionKey in browser cookie DBs — falling back to Burp history" >&2
+
+  # 4. fallback: direct marker (old jar), then the NEWEST browser request to
+  #    claude.ai from Burp history
+  JAR_PATH="$JAR" status=$(direct_marker "$marker")
   if [ "$status" = "000" ]; then
     echo "FAIL: marker request failed (curl_cffi missing?) — $(cat /tmp/fc_err.txt 2>/dev/null)" >&2
     return 2
   fi
   if [ "$status" = "403" ]; then
-    echo "NOTE: direct marker challenged (403) — browser cookies are the source of truth; continuing to extraction" >&2
+    echo "NOTE: direct marker challenged (403) — continuing to extraction" >&2
   fi
-
-  # 2. pull the NEWEST browser request to claude.ai from Burp history
   local sid tool
   curl -sN --max-time 30 "$MCP/" > /tmp/fc_sse.txt &
   local reader=$!
@@ -95,7 +228,7 @@ fetch_once() {
   curl -sN --max-time 10 -X POST "$MCP/?$sid" \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"regex\":\"Host: claude\\\\.ai\",\"count\":100,\"offset\":0}}}" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"regex\":\"Host: claude\\\\.ai\",\"count\":1000,\"offset\":0}}}" \
     -o /tmp/fc_post2.txt
   sleep 2.5
   wait "$reader" 2>/dev/null || true
