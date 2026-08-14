@@ -17,6 +17,18 @@ from .config import (BASE, CREATE_CONVERSATION_PARAMS, DEFAULT_MODEL, FETCH_SCRI
 from .pricing import est_tokens, estimate_cost
 
 
+class AccountError(RuntimeError):
+    """Account-level failure: 403 (auth/tier) or 429 (rate limit).
+
+    Retryable with a different cookie jar when a pool is in use. `.status`
+    carries the HTTP status that triggered it.
+    """
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def uuid7():
     """RFC 9562 UUIDv7 (the web uses v7 for turn message uuids)."""
     ms = int(time.time() * 1000)
@@ -221,9 +233,11 @@ def norm_limit(ml):
 
 def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=True,
                 cookies_path=None, parent_message_uuid=None, is_new_chat=False,
-                writer=None):
+                writer=None, rate_sleep=True):
     """Send one prompt; stream text. Returns dict(status, text, stop, chat_id,
-    assistant_uuid, usage). On 403 with auto_refresh: refresh jar once and retry."""
+    assistant_uuid, usage). On 403 with auto_refresh: refresh jar once and retry.
+    On 429 with rate_sleep=False (server/pool mode): raise AccountError(429)
+    immediately so the caller can rotate to another account."""
     last_err = None
     in_tokens = est_tokens(prompt)
     if chat_id is None:
@@ -284,6 +298,9 @@ def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=
                 pass
             last_err = e
             if e.code == 429:
+                if not rate_sleep:
+                    raise AccountError(
+                        429, "rate limited on this account (429) — rotating")
                 retry = 30
                 try:
                     ra = e.headers.get("Retry-After", "")
@@ -315,7 +332,8 @@ def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=
                     or body.lstrip().lower().startswith("<html")
                 )
                 if session_invalid:
-                    raise RuntimeError(
+                    raise AccountError(
+                        403,
                         "HTTP 403: sessionKey invalid/expired (account_session_invalid) — "
                         "reload claude.ai in the browser and re-login, then fetch_cookies.sh "
                         "will pick up a live session"
@@ -328,13 +346,19 @@ def send_prompt(cookies, org, chat_id, prompt, model, stream=True, auto_refresh=
                         cookies = fresh
                         org = fresh.get("lastActiveOrg") or org
                         continue
+                if cf_challenge and not auto_refresh:
+                    raise AccountError(
+                        403, "HTTP 403: Cloudflare challenge on this session — rotating")
                 if "model" in low or "tier" in low:
-                    raise RuntimeError(
+                    raise AccountError(
+                        403,
                         f"HTTP 403: model '{model}' not available on this account tier")
-                raise RuntimeError(f"HTTP 403: {body[:200]}")
+                raise AccountError(403, f"HTTP 403: {body[:200]}")
             raise RuntimeError(f"HTTP {e.code}: {body[:200]}")
         except urllib.error.URLError as e:
             raise RuntimeError(f"network error: {e.reason}")
+    if last_err is not None and last_err.code in (403, 429):
+        raise AccountError(last_err.code, f"HTTP {last_err.code}: {last_err.read(2000).decode('utf-8','replace')[:200]}")
     raise RuntimeError(f"HTTP {last_err.code}: {last_err.read(2000).decode('utf-8','replace')[:200]}")
 
 

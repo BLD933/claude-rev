@@ -9,7 +9,8 @@ import os
 import re
 
 BASE = "https://claude.ai"
-JAR_DEFAULT = "/tmp/claude-rev-cookies.json"
+JAR_DEFAULT = os.environ.get("CLAUDE_REV_JAR", "/tmp/claude-rev-cookies.json")
+JAR_DIR = os.environ.get("CLAUDE_REV_JAR_DIR", "/tmp/claude-rev-jars")
 ORG_DEFAULT = os.environ.get("CLAUDE_ORG", "")
 FETCH_SCRIPT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fetch_cookies.sh")
@@ -65,6 +66,30 @@ def org_from_jar(path):
             return json.load(f).get("lastActiveOrg", "")
     except Exception:
         return ""
+
+
+def default_jar():
+    """Resolve the single cookie-jar path from env (re-read on every call)."""
+    return os.environ.get("CLAUDE_REV_JAR", JAR_DEFAULT)
+
+
+def jar_pool_paths():
+    """Resolve the cookie-jar pool.
+
+    Priority:
+      1. CLAUDE_REV_JARS  — comma-separated list of jar paths
+      2. *.json files in CLAUDE_REV_JAR_DIR (drop new jars in without restart)
+      3. single jar from CLAUDE_REV_JAR / JAR_DEFAULT
+    """
+    raw = os.environ.get("CLAUDE_REV_JARS", "").strip()
+    if raw:
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    jar_dir = os.environ.get("CLAUDE_REV_JAR_DIR", JAR_DIR)
+    if os.path.isdir(jar_dir):
+        files = sorted(f for f in os.listdir(jar_dir) if f.endswith(".json"))
+        if files:
+            return [os.path.join(jar_dir, f) for f in files]
+    return [default_jar()]
 
 
 ALLOWLIST_FILE = os.path.expanduser("~/.config/claude-rev-tools.json")
